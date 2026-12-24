@@ -58,21 +58,33 @@ def test_create_then_update_with_optimistic_concurrency() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else {}
         sent.append((request.method, request.url.path, body))
+        assert "/rest/api/" not in request.url.path  # Bug 128: the v1 content API answers 410 Gone
+        if request.method == "GET" and request.url.path.endswith("/api/v2/spaces"):
+            return httpx.Response(200, json={"results": [{"id": "524290", "key": "AETHER"}]})
         if request.method == "GET":
+            assert request.url.params["space-id"] == "524290"
+            assert request.url.params["title"] == "Work Record: story-chain-window"
             return httpx.Response(200, json={"results": [page_json("42", 1, "")]})
         if request.method == "POST":
-            return httpx.Response(200, json=page_json("42", 1, body["body"]["storage"]["value"]))
+            return httpx.Response(200, json=page_json("42", 1, body["body"]["value"]))
         if body["version"]["number"] != 2:
             return httpx.Response(409, json={"message": "version conflict"})
-        return httpx.Response(200, json=page_json("42", 2, body["body"]["storage"]["value"]))
+        return httpx.Response(200, json=page_json("42", 2, body["body"]["value"]))
 
     wiki = ConfluenceWikiPublisher(
         BASE, "u", "t", "AETHER", client=httpx.Client(transport=httpx.MockTransport(handler))
     )
     created = wiki.create_or_update("WR", "Work Record: story-chain-window", "# Chain\n", PROPS, None)
-    assert created.properties["state"] == "draft" and sent[0][2]["ancestors"] == [{"id": "WR"}]
+    post = next(s for s in sent if s[0] == "POST")
+    assert created.properties["state"] == "draft" and post[1] == "/wiki/api/v2/pages"
+    assert (post[2]["parentId"], post[2]["spaceId"], post[2]["body"]["representation"]) == (
+        "WR",
+        "524290",
+        "storage",
+    )
     updated = wiki.create_or_update("WR", "Work Record: story-chain-window", "# Chain v2\n", PROPS, 1)
-    assert updated.version == 2 and sent[-1][0] == "PUT"
+    assert updated.version == 2 and sent[-1][0] == "PUT" and sent[-1][1] == "/wiki/api/v2/pages/42"
+    assert sum(s[1].endswith("/api/v2/spaces") for s in sent) == 1  # the space id is resolved once
     try:
         wiki.create_or_update("WR", "Work Record: story-chain-window", "# Chain v3\n", PROPS, 5)
     except RuntimeError as error:
@@ -86,11 +98,16 @@ def test_set_properties_keeps_the_body_and_fills_the_validation_section() -> Non
     puts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path.endswith("/content"):
+        assert "/rest/api/" not in request.url.path
+        if request.method == "GET" and request.url.path.endswith("/api/v2/spaces"):
+            return httpx.Response(200, json={"results": [{"id": "524290", "key": "AETHER"}]})
+        if request.method == "GET" and request.url.path.endswith("/api/v2/pages"):
+            assert request.url.params["body-format"] == "storage"
             return httpx.Response(200, json={"results": [page_json("42", 3, storage)]})
         if request.method == "GET":
+            assert request.url.params["body-format"] == "storage"
             return httpx.Response(200, json=page_json("42", 3, storage))
-        value = json.loads(request.content)["body"]["storage"]["value"]
+        value = json.loads(request.content)["body"]["value"]
         puts.append(value)
         return httpx.Response(200, json=page_json("42", 4, value))
 
