@@ -1,4 +1,4 @@
-"""Confluence Cloud writer for work records (REST API with an HTTP client; LlamaIndex has no writers).
+"""Confluence Cloud writer for work records (REST API v2 with an HTTP client; LlamaIndex has no writers).
 
 - Markdown is converted to storage format (XHTML) with the ``markdown`` library.
 - The common record goes into a Page Properties macro (``details``) at the end of the page, in the
@@ -47,10 +47,11 @@ class ConfluenceWikiPublisher:
     ) -> None:
         self._base = base_url.rstrip("/")
         self._space = space_key
+        self._space_id_cache: str | None = None
         self._client = client or httpx.Client(auth=(email, api_token), timeout=30.0)
 
     def find_page(self, title: str) -> PublishedPage | None:
-        page = self._find(title, expand="version,body.storage")
+        page = self._find(title, body=True)
         return self._published(page) if page else None
 
     def ensure_parent(self, parent_id: str, title: str) -> str:
@@ -87,13 +88,23 @@ class ConfluenceWikiPublisher:
         updated = self._update(page.page_id, page.title, storage, int(current["version"]["number"]))
         return self._published(updated, storage)
 
-    # REST calls
+    # REST calls (Confluence Cloud REST v2; the v1 content API answers 410 Gone, Bug 128)
 
-    def _find(self, title: str, expand: str = "version") -> dict[str, Any] | None:
-        response = self._client.get(
-            f"{self._base}/rest/api/content",
-            params={"spaceKey": self._space, "title": title, "type": "page", "expand": expand},
-        )
+    def _space_id(self) -> str:
+        if self._space_id_cache is None:
+            response = self._client.get(f"{self._base}/api/v2/spaces", params={"keys": self._space})
+            response.raise_for_status()
+            results = response.json().get("results", [])
+            if not results:
+                raise RuntimeError(f"space {self._space!r} not found")
+            self._space_id_cache = str(results[0]["id"])
+        return self._space_id_cache
+
+    def _find(self, title: str, body: bool = False) -> dict[str, Any] | None:
+        params = {"space-id": self._space_id(), "title": title, "status": "current"}
+        if body:
+            params["body-format"] = "storage"
+        response = self._client.get(f"{self._base}/api/v2/pages", params=params)
         response.raise_for_status()
         results = response.json().get("results", [])
         return results[0] if results else None
@@ -105,21 +116,19 @@ class ConfluenceWikiPublisher:
         return str(page["id"])
 
     def _get(self, page_id: str) -> dict[str, Any]:
-        response = self._client.get(
-            f"{self._base}/rest/api/content/{page_id}", params={"expand": "version,body.storage"}
-        )
+        response = self._client.get(f"{self._base}/api/v2/pages/{page_id}", params={"body-format": "storage"})
         response.raise_for_status()
         return response.json()
 
     def _create(self, parent_id: str, title: str, storage: str) -> dict[str, Any]:
         response = self._client.post(
-            f"{self._base}/rest/api/content",
+            f"{self._base}/api/v2/pages",
             json={
-                "type": "page",
+                "spaceId": self._space_id(),
+                "status": "current",
                 "title": title,
-                "space": {"key": self._space},
-                "ancestors": [{"id": parent_id}],
-                "body": {"storage": {"value": storage, "representation": "storage"}},
+                "parentId": parent_id,
+                "body": {"representation": "storage", "value": storage},
             },
         )
         response.raise_for_status()
@@ -127,13 +136,13 @@ class ConfluenceWikiPublisher:
 
     def _update(self, page_id: str, title: str, storage: str, expected_version: int) -> dict[str, Any]:
         response = self._client.put(
-            f"{self._base}/rest/api/content/{page_id}",
+            f"{self._base}/api/v2/pages/{page_id}",
             json={
                 "id": page_id,
-                "type": "page",
+                "status": "current",
                 "title": title,
+                "body": {"representation": "storage", "value": storage},
                 "version": {"number": expected_version + 1, "message": "Work record published by publisher"},
-                "body": {"storage": {"value": storage, "representation": "storage"}},
             },
         )
         if response.status_code == 409:

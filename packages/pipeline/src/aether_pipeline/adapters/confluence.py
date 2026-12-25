@@ -1,4 +1,4 @@
-"""Confluence Cloud reader (read-only). Maps a page to the contract.
+"""Confluence Cloud reader (read-only, REST API v2). Maps a page to the contract.
 
 - Key, type, state and owner come from the Page Properties macro (``details``) in the storage body.
 - Section comes from the page tree ("Section N - ..." ancestors).
@@ -301,47 +301,93 @@ def map_page(page: dict[str, Any], base_url: str) -> SourceItem:
 
 
 class ConfluenceReader:
-    """SourceReader for Confluence Cloud. Credentials come from the environment, read-only account."""
+    """SourceReader for Confluence Cloud (REST API v2); read-only account credentials from the environment.
+
+    The v1 content API answers 410 Gone (Bug 128). v2 has no expand: a page names only its parent, so the
+    ancestor titles (section and exclusions) are rebuilt from the parent chain. ``list_versions`` learns the
+    title and parent of every page of the space; a parent that is not a page (a folder, a whiteboard, a
+    database) is read once per listing.
+    """
+
+    _PARENT_PATHS = {
+        "page": "pages",
+        "folder": "folders",
+        "whiteboard": "whiteboards",
+        "database": "databases",
+    }
 
     def __init__(self, base_url: str, email: str, api_token: str, client: httpx.Client | None = None) -> None:
         self._base_url = base_url.rstrip("/")
+        parts = urlsplit(self._base_url)
+        self._origin = f"{parts.scheme}://{parts.netloc}"
         self._client = client or httpx.Client(auth=(email, api_token), timeout=30.0)
+        self._nodes: dict[
+            str, tuple[str, str | None, str | None]
+        ] = {}  # id -> (title, parent id, parent type)
+
+    def _get(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        response = self._client.get(url, params=params)
+        response.raise_for_status()
+        return response.json()
+
+    def _node(self, node_id: str, node_type: str) -> tuple[str, str | None, str | None]:
+        if node_id not in self._nodes:
+            path = self._PARENT_PATHS.get(node_type or "page", "pages")
+            data = self._get(f"{self._base_url}/api/v2/{path}/{node_id}")
+            self._nodes[node_id] = (data.get("title", ""), data.get("parentId"), data.get("parentType"))
+        return self._nodes[node_id]
+
+    def _ancestors(self, parent_id: str | None, parent_type: str | None) -> tuple[str, ...]:
+        """Titles from the top of the tree down to the direct parent, as the v1 ``ancestors`` gave them."""
+        titles: list[str] = []
+        seen: set[str] = set()
+        while parent_id and parent_id not in seen:
+            seen.add(parent_id)
+            title, parent_id, parent_type = self._node(str(parent_id), parent_type or "page")
+            titles.append(title)
+        return tuple(reversed(titles))
 
     def read(self, item_id: str) -> SourceItem:
-        response = self._client.get(
-            f"{self._base_url}/rest/api/content/{item_id}",
-            params={"expand": "body.storage,body.export_view,version,ancestors"},
-        )
-        response.raise_for_status()
-        return map_page(response.json(), self._base_url)
+        page = self._get(f"{self._base_url}/api/v2/pages/{item_id}", {"body-format": "storage"})
+        export = self._get(f"{self._base_url}/api/v2/pages/{item_id}", {"body-format": "export_view"})
+        self._nodes[str(page["id"])] = (page["title"], page.get("parentId"), page.get("parentType"))
+        shaped = {
+            "id": page["id"],
+            "title": page["title"],
+            "status": page.get("status"),
+            "version": {"number": page["version"]["number"]},
+            "_links": {"webui": page.get("_links", {}).get("webui", f"/pages/{page['id']}")},
+            "body": {
+                "storage": {"value": page["body"]["storage"]["value"]},
+                "export_view": {"value": export["body"]["export_view"]["value"]},
+            },
+            "ancestors": [
+                {"title": t} for t in self._ancestors(page.get("parentId"), page.get("parentType"))
+            ],
+        }
+        return map_page(shaped, self._base_url)
 
     def list_versions(self, scope: dict[str, Any]) -> Iterable[ListedItem]:
         """Current pages of the space with their version and ancestors; bodies are not read.
 
         Archived and deleted pages are not listed, so the sync plan reports them as deleted.
         """
-        start, limit = 0, 100
-        while True:
-            response = self._client.get(
-                f"{self._base_url}/rest/api/content",
-                params={
-                    "spaceKey": scope["space"],
-                    "type": "page",
-                    "status": "current",
-                    "expand": "version,ancestors",
-                    "start": start,
-                    "limit": limit,
-                },
+        spaces = self._get(f"{self._base_url}/api/v2/spaces", {"keys": scope["space"]}).get("results", [])
+        if not spaces:
+            raise RuntimeError(f"space {scope['space']!r} not found")
+        pages: list[dict[str, Any]] = []
+        url: str | None = f"{self._base_url}/api/v2/spaces/{spaces[0]['id']}/pages"
+        params: dict[str, Any] | None = {"status": "current", "limit": 250}
+        while url:
+            data = self._get(url, params)
+            pages.extend(data.get("results", []))
+            following = data.get("_links", {}).get("next")
+            url, params = (self._origin + following if following else None), None
+        self._nodes = {str(p["id"]): (p["title"], p.get("parentId"), p.get("parentType")) for p in pages}
+        for page in pages:
+            yield ListedItem(
+                item_id=str(page["id"]),
+                version=str(page["version"]["number"]),
+                title=page["title"],
+                ancestor_titles=self._ancestors(page.get("parentId"), page.get("parentType")),
             )
-            response.raise_for_status()
-            data = response.json()
-            for page in data.get("results", []):
-                yield ListedItem(
-                    item_id=str(page["id"]),
-                    version=str(page["version"]["number"]),
-                    title=page["title"],
-                    ancestor_titles=tuple(a["title"] for a in page.get("ancestors", [])),
-                )
-            if data.get("size", 0) < limit or "next" not in data.get("_links", {}):
-                return
-            start += limit

@@ -68,26 +68,76 @@ def test_nested_macros_inside_details_do_not_end_it_early() -> None:
 
 
 def test_list_versions_pages_through_the_space_without_bodies() -> None:
+    """Bug 128: REST v2 (the v1 content API answers 410 Gone); ancestors rebuilt from the parent chain."""
+
     def page_json(i: int) -> dict[str, object]:
-        return {
-            "id": str(i),
-            "title": f"Page {i}",
-            "version": {"number": i % 3 + 1},
-            "ancestors": [{"title": "Home"}],
-        }
+        parent = (
+            {"parentId": "1", "parentType": "page"} if i > 1 else {"parentId": "F", "parentType": "folder"}
+        )
+        return {"id": str(i), "title": f"Page {i}", "version": {"number": i % 3 + 1}, **parent}
 
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        start = int(request.url.params["start"])
-        results = [page_json(i) for i in range(start, min(start + 100, 130))]
-        links = {"next": "/rest/api/content?start=100"} if start == 0 else {}
-        return httpx.Response(200, json={"results": results, "size": len(results), "_links": links})
+        path = request.url.path
+        if path.endswith("/api/v2/spaces"):
+            assert request.url.params["keys"] == "AETHER"
+            return httpx.Response(200, json={"results": [{"id": "524290", "key": "AETHER"}]})
+        if path.endswith("/api/v2/folders/F"):
+            return httpx.Response(200, json={"id": "F", "title": "Home folder", "parentId": None})
+        assert path == "/wiki/api/v2/spaces/524290/pages"
+        cursor = request.url.params.get("cursor")
+        ids = range(1, 251) if cursor is None else range(251, 281)
+        links = {"next": "/wiki/api/v2/spaces/524290/pages?cursor=abc"} if cursor is None else {}
+        return httpx.Response(200, json={"results": [page_json(i) for i in ids], "_links": links})
 
     reader = ConfluenceReader(BASE, "u", "t", client=httpx.Client(transport=httpx.MockTransport(handler)))
     items = list(reader.list_versions({"space": "AETHER"}))
-    assert len(items) == 130 and items[0].version == "1" and items[0].ancestor_titles == ("Home",)
-    assert [r.url.params["start"] for r in requests] == ["0", "100"]
-    assert "body" not in requests[0].url.params["expand"]
-    assert requests[0].url.params["status"] == "current"
+    assert len(items) == 280 and items[0].version == "2"
+    assert items[0].ancestor_titles == ("Home folder",)
+    assert items[5].ancestor_titles == ("Home folder", "Page 1")
+    listed = [r for r in requests if r.url.path.endswith("/pages")]
+    assert [r.url.params.get("cursor") for r in listed] == [None, "abc"]
+    assert listed[0].url.params["status"] == "current" and "body-format" not in listed[0].url.params
+    assert not any("/rest/api/" in r.url.path for r in requests)
+    assert sum(r.url.path.endswith("/folders/F") for r in requests) == 1  # a folder is read once
+
+
+def test_read_maps_a_v2_page_with_both_bodies_and_its_ancestors() -> None:
+    storage = PAGE["body"]["storage"]["value"]
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path
+        if path == "/wiki/api/v2/pages/8192018":
+            fmt = request.url.params["body-format"]
+            value = storage if fmt == "storage" else "<h1>Ship Selection</h1>"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "8192018",
+                    "title": "Ship Selection",
+                    "status": "current",
+                    "parentId": "20",
+                    "parentType": "page",
+                    "version": {"number": 2},
+                    "body": {fmt: {"representation": fmt, "value": value}},
+                    "_links": {"webui": "/spaces/AETHER/pages/8192018/Ship+Selection"},
+                },
+            )
+        nodes = {"20": ("Section 3 - Product", "10"), "10": ("Project Aether Home", None)}
+        node = path.rsplit("/", 1)[-1]
+        title, parent = nodes[node]
+        return httpx.Response(
+            200, json={"id": node, "title": title, "parentId": parent, "parentType": "page"}
+        )
+
+    reader = ConfluenceReader(BASE, "u", "t", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    item = reader.read("8192018")
+    a = item.artifact
+    assert item.ancestor_titles == ("Project Aether Home", "Section 3 - Product")
+    assert (a.key, a.section, a.source.version) == ("feature-ship-selection", "product", "2")
+    assert a.source.canonical_url == BASE + "/spaces/AETHER/pages/8192018/Ship+Selection"
+    assert not any("/rest/api/" in r.url.path for r in requests)
